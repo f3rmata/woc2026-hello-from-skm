@@ -9,6 +9,7 @@ NCPU ?= $(shell nproc)
 
 BZIMAGE := $(KDIR)/arch/x86_64/boot/bzImage
 ROOTFS := $(BDIR)/rootfs.img
+BUSYBOX_CONFIG := $(BDIR)/.config
 BUSYBOX_BIN := $(BDIR)/busybox
 BUSYBOX_INSTALL := $(BDIR)/_install
 
@@ -27,14 +28,28 @@ rebuild: clean-build build
 kernel: $(BZIMAGE)
 
 $(BZIMAGE):
+	@echo "Applying custom kernel configuration..."
+	@cp qemu-busybox-min.config $(KDIR)/.config
 	@echo "Building linux kernel..."
-	@cd $(KDIR) && yes "" | make LLVM=1 CLIPPY=1 $(TARGET) -j$(NCPU) || [ $$? -eq 141 ]
+	@cd $(KDIR) && yes "" | make LLVM=1 CLIPPY=1 oldconfig
+	@cd $(KDIR) && make LLVM=1 CLIPPY=1 $(TARGET) -j$(NCPU) || [ $$? -eq 141 ]
 
-busybox: $(BUSYBOX_BIN)
+.PHONY: busybox-config
+
+busybox-config:
+	@echo "Configuring busybox..."
+	@if [ ! -f $(BDIR)/.config ]; then \
+		make -C $(BDIR) defconfig; \
+		sed -i 's/# CONFIG_STATIC is not set/CONFIG_STATIC=y/' $(BDIR)/.config; \
+		yes "" | make -C $(BDIR) oldconfig; \
+	fi
+
+busybox: busybox-config $(BUSYBOX_BIN)
 
 $(BUSYBOX_BIN):
 	@echo "Building busybox..."
-	@cd $(BDIR) && yes "" | make -j$(NCPU) || [ $$? -eq 141 ]
+	@cd $(BDIR) && make -j$(NCPU)
+	@file $(BUSYBOX_BIN) | grep -q "statically linked" || (echo "Error: BusyBox is not statically linked!" && exit 1)
 
 rootfs: $(ROOTFS)
 
@@ -66,7 +81,7 @@ module-install: module
 	@echo "Installing module to rootfs..."
 	@mkdir -p $(BUSYBOX_INSTALL)/lib/modules
 	@cp $(MODULE_KO) $(BUSYBOX_INSTALL)/lib/modules/
-	@cp $(MODULE_SRC)/magic.ko $(BUSYBOX_INSTALL)/lib/modules/
+#	@cp $(MODULE_SRC)/magic.ko $(BUSYBOX_INSTALL)/lib/modules/
 	@touch $(ROOTFS_STAMP)
 
 tools: $(TDIR)/$(USERSPACE_PROG).c
@@ -85,6 +100,7 @@ tools-install: tools
 
 repack-rootfs: $(BUSYBOX_INSTALL)
 	@echo "Packing rootfs image..."; \
+	ln -sf sbin/init $(BUSYBOX_INSTALL)/init; \
 	cd $(BUSYBOX_INSTALL) && find . | cpio -o -H newc | gzip > ../rootfs.img; \
 	touch $(ROOTFS_STAMP);
 
@@ -93,7 +109,7 @@ run: build
 	scripts/run.sh -b $(BDIR) -k $(KDIR)
 
 setup:
-	SUBMODULE_DEPTH=$(SUBMODULE_DEPTH) scripts/setup.sh
+	- SUBMODULE_DEPTH=$(SUBMODULE_DEPTH) scripts/setup.sh
 
 clean-build:
 	@echo "Cleaning build artifacts..."

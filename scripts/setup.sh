@@ -1,5 +1,9 @@
 #!/bin/bash
 
+export LLVM=1
+export LLVM_IAS=1
+export LLVM_VERSION=15
+
 set -euo pipefail
 
 usage() {

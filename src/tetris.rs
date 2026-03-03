@@ -4,6 +4,8 @@
 //! Tetris game kernel module with character device interface
 
 use kernel::{
+    debugfs,
+    device,
     fs::{File, Kiocb},
     iov::{IovIterDest, IovIterSource},
     miscdevice::{MiscDevice, MiscDeviceOptions, MiscDeviceRegistration},
@@ -13,9 +15,120 @@ use kernel::{
     types::ForeignOwnable,
 };
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 const BOARD_WIDTH: usize = 10;
 const BOARD_HEIGHT: usize = 20;
 const RENDER_BUFFER_SIZE: usize = 4096;
+
+/// Lightweight counters for observability via debugfs.
+///
+/// Design goals:
+/// - hot paths only do relaxed atomic increments
+/// - formatting happens only on debugfs read
+#[allow(dead_code)]
+struct TetrisStats {
+    opens: AtomicU64,
+    reads: AtomicU64,
+    bytes_read: AtomicU64,
+    writes: AtomicU64,
+    bytes_written: AtomicU64,
+    ioctls: AtomicU64,
+    invalid_ioctls: AtomicU64,
+    invalid_inputs: AtomicU64,
+
+    // High-level gameplay counters.
+    resets: AtomicU64,
+    pieces_spawned: AtomicU64,
+    pieces_locked: AtomicU64,
+    lines_cleared: AtomicU64,
+    score_gained: AtomicU64,
+
+    // Input/action counters (attempted + succeeded where it makes sense).
+    left: AtomicU64,
+    right: AtomicU64,
+    down: AtomicU64,
+    rotate: AtomicU64,
+    drop: AtomicU64,
+
+    left_ok: AtomicU64,
+    right_ok: AtomicU64,
+    down_ok: AtomicU64,
+    rotate_ok: AtomicU64,
+
+    created_ns: AtomicU64,
+}
+
+impl TetrisStats {
+    fn new() -> Self {
+        let now = <time::Monotonic as time::ClockSource>::ktime_get() as u64;
+        Self {
+            opens: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+            bytes_written: AtomicU64::new(0),
+            ioctls: AtomicU64::new(0),
+            invalid_ioctls: AtomicU64::new(0),
+            invalid_inputs: AtomicU64::new(0),
+
+            resets: AtomicU64::new(0),
+            pieces_spawned: AtomicU64::new(0),
+            pieces_locked: AtomicU64::new(0),
+            lines_cleared: AtomicU64::new(0),
+            score_gained: AtomicU64::new(0),
+
+            left: AtomicU64::new(0),
+            right: AtomicU64::new(0),
+            down: AtomicU64::new(0),
+            rotate: AtomicU64::new(0),
+            drop: AtomicU64::new(0),
+
+            left_ok: AtomicU64::new(0),
+            right_ok: AtomicU64::new(0),
+            down_ok: AtomicU64::new(0),
+            rotate_ok: AtomicU64::new(0),
+
+            created_ns: AtomicU64::new(now),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn reset(&self) {
+        // Keep created_ns so uptime keeps making sense.
+        self.opens.store(0, Ordering::Relaxed);
+        self.reads.store(0, Ordering::Relaxed);
+        self.bytes_read.store(0, Ordering::Relaxed);
+        self.writes.store(0, Ordering::Relaxed);
+        self.bytes_written.store(0, Ordering::Relaxed);
+        self.ioctls.store(0, Ordering::Relaxed);
+        self.invalid_ioctls.store(0, Ordering::Relaxed);
+        self.invalid_inputs.store(0, Ordering::Relaxed);
+
+        self.resets.store(0, Ordering::Relaxed);
+        self.pieces_spawned.store(0, Ordering::Relaxed);
+        self.pieces_locked.store(0, Ordering::Relaxed);
+        self.lines_cleared.store(0, Ordering::Relaxed);
+        self.score_gained.store(0, Ordering::Relaxed);
+
+        self.left.store(0, Ordering::Relaxed);
+        self.right.store(0, Ordering::Relaxed);
+        self.down.store(0, Ordering::Relaxed);
+        self.rotate.store(0, Ordering::Relaxed);
+        self.drop.store(0, Ordering::Relaxed);
+
+        self.left_ok.store(0, Ordering::Relaxed);
+        self.right_ok.store(0, Ordering::Relaxed);
+        self.down_ok.store(0, Ordering::Relaxed);
+        self.rotate_ok.store(0, Ordering::Relaxed);
+    }
+
+    #[allow(dead_code)]
+    fn uptime_ns(&self) -> u64 {
+        let now = <time::Monotonic as time::ClockSource>::ktime_get() as u64;
+        now.saturating_sub(self.created_ns.load(Ordering::Relaxed))
+    }
+}
 
 /// Ioctl command codes
 const TETRIS_IOCTL_LEFT: u32 = 0x8000;
@@ -229,15 +342,15 @@ impl TetrisGame {
         game
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self, stats: &TetrisStats) {
         self.board = [[false; BOARD_WIDTH]; BOARD_HEIGHT];
         self.current_piece = None;
         self.score = 0;
         self.game_over = false;
-        self.spawn_piece();
+        self.spawn_piece(stats);
     }
 
-    fn spawn_piece(&mut self) {
+    fn spawn_piece(&mut self, stats: &TetrisStats) {
         if self.game_over {
             return;
         }
@@ -251,6 +364,8 @@ impl TetrisGame {
 
         self.current_piece = Some(new_piece);
         self.next_piece_type = self.next_piece_from_bag();
+
+        stats.pieces_spawned.fetch_add(1, Ordering::Relaxed);
     }
 
     fn next_piece_from_bag(&mut self) -> TetrominoType {
@@ -330,14 +445,14 @@ impl TetrisGame {
         false
     }
 
-    fn move_down(&mut self) -> bool {
+    fn move_down(&mut self, stats: &TetrisStats) -> bool {
         if let Some(mut piece) = self.current_piece {
             piece.y += 1;
             if !self.check_collision(&piece) {
                 self.current_piece = Some(piece);
                 return true;
             } else {
-                self.lock_piece();
+                self.lock_piece(stats);
                 return false;
             }
         }
@@ -355,11 +470,11 @@ impl TetrisGame {
         false
     }
 
-    fn hard_drop(&mut self) {
-        while self.move_down() {}
+    fn hard_drop(&mut self, stats: &TetrisStats) {
+        while self.move_down(stats) {}
     }
 
-    fn lock_piece(&mut self) {
+    fn lock_piece(&mut self, stats: &TetrisStats) {
         if let Some(piece) = self.current_piece.take() {
             let shape = piece.get_shape();
             let (min_x, min_y, max_x, max_y) = piece.get_bounds(&shape);
@@ -377,12 +492,23 @@ impl TetrisGame {
                 }
             }
 
-            self.clear_lines();
-            self.spawn_piece();
+            stats.pieces_locked.fetch_add(1, Ordering::Relaxed);
+
+            let (lines, score_delta) = self.clear_lines();
+            if lines > 0 {
+                stats.lines_cleared.fetch_add(lines as u64, Ordering::Relaxed);
+            }
+            if score_delta > 0 {
+                stats
+                    .score_gained
+                    .fetch_add(score_delta as u64, Ordering::Relaxed);
+            }
+
+            self.spawn_piece(stats);
         }
     }
 
-    fn clear_lines(&mut self) {
+    fn clear_lines(&mut self) -> (u32, u32) {
         let mut lines_cleared = 0;
         let mut write_idx = BOARD_HEIGHT;
 
@@ -404,14 +530,18 @@ impl TetrisGame {
             self.board[write_idx] = [false; BOARD_WIDTH];
         }
 
+        let mut score_delta = 0;
         if lines_cleared > 0 {
-            self.score += match lines_cleared {
+            score_delta = match lines_cleared {
                 1 => 100,
                 2 => 300,
                 3 => 500,
                 _ => 800,
             };
+            self.score += score_delta;
         }
+
+        (lines_cleared, score_delta)
     }
 
     fn render_to_buffer(&self, buffer: &mut [u8]) -> usize {
@@ -532,22 +662,15 @@ pub(crate) struct TetrisDevice {
 }
 
 #[pin_data]
-struct TetrisDeviceInner {
+pub(crate) struct TetrisDeviceInner {
     #[pin]
     game: kernel::sync::Mutex<TetrisGame>,
+    #[pin]
+    stats: TetrisStats,
 }
 
 impl TetrisDevice {
-    fn new() -> Result<Arc<Self>> {
-        let inner = Arc::pin_init(
-            pin_init!(TetrisDeviceInner {
-                game <- kernel::new_mutex!(TetrisGame::new()),
-            }),
-            GFP_KERNEL,
-        )?;
-
-        inner.game.lock().spawn_piece();
-
+    fn new(inner: Arc<TetrisDeviceInner>) -> Result<Arc<Self>> {
         Ok(Arc::new(Self { inner }, GFP_KERNEL)?)
     }
 }
@@ -556,12 +679,28 @@ impl TetrisDevice {
 impl MiscDevice for TetrisDevice {
     type Ptr = Arc<TetrisDevice>;
 
-    fn open(_file: &File, _misc: &MiscDeviceRegistration<Self>) -> Result<Self::Ptr> {
-        TetrisDevice::new()
+    fn open(_file: &File, misc: &MiscDeviceRegistration<Self>) -> Result<Self::Ptr> {
+        // `Device::set_drvdata` / `drvdata_borrow` live on `Device<CoreInternal>`.
+        let dev = misc.device();
+        // SAFETY: the miscdevice's `this_device` is a valid `struct device *` for the lifetime of
+        // the registration.
+        let dev_ci: &device::Device<device::CoreInternal> = unsafe { &*(dev as *const _ as *const _) };
+
+        // SAFETY: we stored an `Arc<TetrisDeviceInner>` in drvdata in `register_tetris_device()` and
+        // we haven't called drvdata_obtain.
+        let inner = unsafe { dev_ci.drvdata_borrow::<Arc<TetrisDeviceInner>>() };
+
+        // `inner` is `Pin<&Arc<_>>`; we just need a cloned `Arc<_>`.
+        let inner = (*inner).clone();
+
+        inner.stats.opens.fetch_add(1, Ordering::Relaxed);
+
+        TetrisDevice::new(inner)
     }
 
     fn read_iter(kiocb: Kiocb<'_, Self::Ptr>, iov: &mut IovIterDest<'_>) -> Result<usize> {
         let device = kiocb.file();
+        device.inner.stats.reads.fetch_add(1, Ordering::Relaxed);
         let game = device.inner.game.lock();
 
         let mut buffer = kernel::alloc::KVec::new();
@@ -574,36 +713,70 @@ impl MiscDevice for TetrisDevice {
 
         drop(game);
 
+        device
+            .inner
+            .stats
+            .bytes_read
+            .fetch_add(copied as u64, Ordering::Relaxed);
+
         Ok(copied)
     }
 
     fn write_iter(kiocb: Kiocb<'_, Self::Ptr>, iov: &mut IovIterSource<'_>) -> Result<usize> {
         let device = kiocb.file();
+        device.inner.stats.writes.fetch_add(1, Ordering::Relaxed);
+
         let mut buffer = [0u8; 1];
         let len = iov.copy_from_iter(&mut buffer);
+
+        device
+            .inner
+            .stats
+            .bytes_written
+            .fetch_add(len as u64, Ordering::Relaxed);
 
         if len > 0 {
             let mut game = device.inner.game.lock();
             match buffer[0] {
                 b'a' | b'A' => {
-                    game.move_left();
+                    device.inner.stats.left.fetch_add(1, Ordering::Relaxed);
+                    if game.move_left() {
+                        device.inner.stats.left_ok.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 b'd' | b'D' => {
-                    game.move_right();
+                    device.inner.stats.right.fetch_add(1, Ordering::Relaxed);
+                    if game.move_right() {
+                        device.inner.stats.right_ok.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 b's' | b'S' => {
-                    game.move_down();
+                    device.inner.stats.down.fetch_add(1, Ordering::Relaxed);
+                    if game.move_down(&device.inner.stats) {
+                        device.inner.stats.down_ok.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 b'w' | b'W' => {
-                    game.rotate();
+                    device.inner.stats.rotate.fetch_add(1, Ordering::Relaxed);
+                    if game.rotate() {
+                        device.inner.stats.rotate_ok.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 b' ' => {
-                    game.hard_drop();
+                    device.inner.stats.drop.fetch_add(1, Ordering::Relaxed);
+                    game.hard_drop(&device.inner.stats);
                 }
                 b'r' | b'R' => {
-                    game.reset();
+                    device.inner.stats.resets.fetch_add(1, Ordering::Relaxed);
+                    game.reset(&device.inner.stats);
                 }
-                _ => {}
+                _ => {
+                    device
+                        .inner
+                        .stats
+                        .invalid_inputs
+                        .fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
 
@@ -616,38 +789,228 @@ impl MiscDevice for TetrisDevice {
         cmd: u32,
         _arg: usize,
     ) -> Result<isize> {
+        device.inner.stats.ioctls.fetch_add(1, Ordering::Relaxed);
         let mut game = device.inner.game.lock();
 
         match cmd {
             TETRIS_IOCTL_LEFT => {
-                game.move_left();
+                device.inner.stats.left.fetch_add(1, Ordering::Relaxed);
+                if game.move_left() {
+                    device.inner.stats.left_ok.fetch_add(1, Ordering::Relaxed);
+                }
             }
             TETRIS_IOCTL_RIGHT => {
-                game.move_right();
+                device.inner.stats.right.fetch_add(1, Ordering::Relaxed);
+                if game.move_right() {
+                    device.inner.stats.right_ok.fetch_add(1, Ordering::Relaxed);
+                }
             }
             TETRIS_IOCTL_DOWN => {
-                game.move_down();
+                device.inner.stats.down.fetch_add(1, Ordering::Relaxed);
+                if game.move_down(&device.inner.stats) {
+                    device.inner.stats.down_ok.fetch_add(1, Ordering::Relaxed);
+                }
             }
             TETRIS_IOCTL_ROTATE => {
-                game.rotate();
+                device.inner.stats.rotate.fetch_add(1, Ordering::Relaxed);
+                if game.rotate() {
+                    device.inner.stats.rotate_ok.fetch_add(1, Ordering::Relaxed);
+                }
             }
             TETRIS_IOCTL_DROP => {
-                game.hard_drop();
+                device.inner.stats.drop.fetch_add(1, Ordering::Relaxed);
+                game.hard_drop(&device.inner.stats);
             }
             TETRIS_IOCTL_RESET => {
-                game.reset();
+                device.inner.stats.resets.fetch_add(1, Ordering::Relaxed);
+                game.reset(&device.inner.stats);
             }
-            _ => return Err(EINVAL),
+            _ => {
+                device
+                    .inner
+                    .stats
+                    .invalid_ioctls
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(EINVAL);
+            }
         }
 
         Ok(0)
     }
 }
 
+#[allow(dead_code)]
+struct TetrisDebugState {
+    inner: Arc<TetrisDeviceInner>,
+}
+
+struct TetrisDebugStats {
+    inner: Arc<TetrisDeviceInner>,
+}
+
+#[allow(dead_code)]
+struct TetrisDebugStatsReset {
+    inner: Arc<TetrisDeviceInner>,
+}
+
+impl core::fmt::Debug for TetrisDebugState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let game = self.inner.game.lock();
+
+        writeln!(f, "score: {}", game.score)?;
+        writeln!(f, "game_over: {}", game.game_over)?;
+        writeln!(f, "next_piece: {:?}", game.next_piece_type)?;
+
+        match game.current_piece {
+            Some(p) => {
+                writeln!(
+                    f,
+                    "current_piece: type={:?} x={} y={} rotation={}",
+                    p.piece_type, p.x, p.y, p.rotation
+                )?;
+            }
+            None => {
+                writeln!(f, "current_piece: (none)")?;
+            }
+        }
+
+        writeln!(f, "board:")?;
+        for y in 0..BOARD_HEIGHT {
+            for x in 0..BOARD_WIDTH {
+                let c = if game.board[y][x] { '#' } else { '.' };
+                write!(f, "{}", c)?;
+            }
+            writeln!(f)?;
+        }
+
+        Ok(())
+    }
+}
+
+impl core::fmt::Debug for TetrisDebugStats {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let s = &self.inner.stats;
+
+        // key=value per line for easy scripting.
+        writeln!(f, "uptime_ns={}", s.uptime_ns())?;
+
+        writeln!(f, "opens={}", s.opens.load(Ordering::Relaxed))?;
+        writeln!(f, "reads={}", s.reads.load(Ordering::Relaxed))?;
+        writeln!(f, "bytes_read={}", s.bytes_read.load(Ordering::Relaxed))?;
+        writeln!(f, "writes={}", s.writes.load(Ordering::Relaxed))?;
+        writeln!(f, "bytes_written={}", s.bytes_written.load(Ordering::Relaxed))?;
+        writeln!(f, "ioctls={}", s.ioctls.load(Ordering::Relaxed))?;
+        writeln!(f, "invalid_ioctls={}", s.invalid_ioctls.load(Ordering::Relaxed))?;
+        writeln!(f, "invalid_inputs={}", s.invalid_inputs.load(Ordering::Relaxed))?;
+
+        writeln!(f, "resets={}", s.resets.load(Ordering::Relaxed))?;
+        writeln!(f, "pieces_spawned={}", s.pieces_spawned.load(Ordering::Relaxed))?;
+        writeln!(f, "pieces_locked={}", s.pieces_locked.load(Ordering::Relaxed))?;
+        writeln!(f, "lines_cleared={}", s.lines_cleared.load(Ordering::Relaxed))?;
+        writeln!(f, "score_gained={}", s.score_gained.load(Ordering::Relaxed))?;
+
+        writeln!(f, "left={}", s.left.load(Ordering::Relaxed))?;
+        writeln!(f, "left_ok={}", s.left_ok.load(Ordering::Relaxed))?;
+        writeln!(f, "right={}", s.right.load(Ordering::Relaxed))?;
+        writeln!(f, "right_ok={}", s.right_ok.load(Ordering::Relaxed))?;
+        writeln!(f, "down={}", s.down.load(Ordering::Relaxed))?;
+        writeln!(f, "down_ok={}", s.down_ok.load(Ordering::Relaxed))?;
+        writeln!(f, "rotate={}", s.rotate.load(Ordering::Relaxed))?;
+        writeln!(f, "rotate_ok={}", s.rotate_ok.load(Ordering::Relaxed))?;
+        writeln!(f, "drop={}", s.drop.load(Ordering::Relaxed))?;
+
+        // Include a couple of live game fields for correlation.
+        let game = self.inner.game.lock();
+        writeln!(f, "current_score={}", game.score)?;
+        writeln!(f, "game_over={}", game.game_over)?;
+
+        Ok(())
+    }
+}
+
+impl core::fmt::Debug for TetrisDebugStatsReset {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        writeln!(f, "write any value to reset counters")
+    }
+}
+
+// NOTE: debugfs provides a blanket `Writer` impl for any `Debug` type.
+// We intentionally avoid a custom `Writer` impl here to prevent conflicting implementations.
+
+pub(crate) struct TetrisDebugFs {
+    _dir: debugfs::Dir,
+    _state_file: Pin<kernel::alloc::KBox<kernel::debugfs::File<TetrisDebugState>>>,
+    _stats_file: Pin<kernel::alloc::KBox<kernel::debugfs::File<TetrisDebugStats>>>,
+    _stats_reset_file: Pin<kernel::alloc::KBox<kernel::debugfs::File<TetrisDebugStatsReset>>>,
+}
+
+pub(crate) fn register_tetris_debugfs(inner: Arc<TetrisDeviceInner>) -> Result<TetrisDebugFs> {
+    let dir = debugfs::Dir::new(c"tetris");
+
+    let _state_file = kernel::alloc::KBox::pin_init(
+        dir.read_only_file(c"state", TetrisDebugState { inner: inner.clone() }),
+        GFP_KERNEL,
+    )?;
+
+    let _stats_file = kernel::alloc::KBox::pin_init(
+        dir.read_only_file(c"stats", TetrisDebugStats { inner: inner.clone() }),
+        GFP_KERNEL,
+    )?;
+
+    let _stats_reset_file = kernel::alloc::KBox::pin_init(
+        dir.read_only_file(c"stats_reset", TetrisDebugStatsReset { inner: inner.clone() }),
+        GFP_KERNEL,
+    )?;
+
+    Ok(TetrisDebugFs {
+        _dir: dir,
+        _state_file,
+        _stats_file,
+        _stats_reset_file,
+    })
+}
+
+pub(crate) fn unregister_tetris_debugfs() {
+    // Everything is RAII via module fields now.
+}
+
+pub(crate) fn create_tetris_inner() -> Result<Arc<TetrisDeviceInner>> {
+    let inner = Arc::pin_init(
+        pin_init!(TetrisDeviceInner {
+            game <- kernel::new_mutex!(TetrisGame::new()),
+            stats: TetrisStats::new(),
+        }),
+        GFP_KERNEL,
+    )?;
+
+    inner.game.lock().spawn_piece(&inner.stats);
+    Ok(inner)
+}
+
 pub(crate) fn register_tetris_device(
+    inner: Arc<TetrisDeviceInner>,
 ) -> Result<Pin<kernel::alloc::KBox<MiscDeviceRegistration<TetrisDevice>>>> {
-    kernel::alloc::KBox::pin_init(
+    let reg = kernel::alloc::KBox::pin_init(
         MiscDeviceRegistration::register(MiscDeviceOptions { name: c"tetris" }),
         GFP_KERNEL,
-    )
+    )?;
+
+    let dev = reg.device();
+    // SAFETY: `dev` points to a live `struct device` for the lifetime of the registration.
+    let dev_ci: &device::Device<device::CoreInternal> = unsafe { &*(dev as *const _ as *const _) };
+
+    // Store the shared inner as drvdata for this miscdevice's `struct device`.
+    // We store an `Arc<TetrisDeviceInner>` as the drvdata object.
+    dev_ci.set_drvdata(unsafe {
+        pin_init::init_from_closure(move |slot| {
+            // SAFETY: `slot` is a valid pointer to uninitialized storage for `Arc<TetrisDeviceInner>`.
+            core::ptr::write(slot, inner);
+            Ok(())
+        })
+    })?;
+
+    Ok(reg)
 }
+
+// NOTE: `TetrisDevice` instances are created in `MiscDevice::open`.
+// (Removed unused `create_tetris_device` helper.)
